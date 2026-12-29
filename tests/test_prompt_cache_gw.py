@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Offline unit & loopback HTTP integration tests for prompt_cache_gw.py (18 tests)."""
+"""Offline unit & loopback HTTP integration tests for prompt_cache_gw.py (22 tests)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,10 @@ sys.dont_write_bytecode = True
 import http.server
 import io
 import json
+import os
+import socket
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -310,6 +313,218 @@ class TestPromptCacheGW(unittest.TestCase):
         self.assertTrue(b["ok"])
         self.assertTrue(b["error_preserved"])
         self.assertGreater(b["saved_pct"], 50.0)
+
+    def _raw_http(self, port: int, payload: bytes, timeout: float = 3.0, *, shutdown_write: bool = False) -> bytes:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(payload)
+            if shutdown_write:
+                try:
+                    sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+            chunks: list[bytes] = []
+            while True:
+                try:
+                    data = sock.recv(4096)
+                except (TimeoutError, socket.timeout):
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks)
+
+    def test_19_non_ascii_and_utf8_admin_token_returns_clean_401(self) -> None:
+        up, up_t, gws, gw_t, _ = self._start_servers()
+        try:
+            for bad_tok in (b"\xff\xfe\x80\x9f-latin1", "中文管理令牌".encode("utf-8"), b""):
+                raw = (
+                    b"GET /stats HTTP/1.1\r\n"
+                    + f"Host: 127.0.0.1:{gws.server_port}\r\n".encode("ascii")
+                    + b"X-Admin-Token: "
+                    + bad_tok
+                    + b"\r\nConnection: close\r\n\r\n"
+                )
+                resp = self._raw_http(gws.server_port, raw)
+                self.assertTrue(resp.startswith(b"HTTP/1.0 401 ") or resp.startswith(b"HTTP/1.1 401 "), resp)
+                body_part = resp.split(b"\r\n\r\n", 1)[1]
+                self.assertEqual(json.loads(body_part)["error"], "unauthorized")
+
+            # Valid token continues to succeed with 200
+            c_ok, b_ok, _ = self._http(gws.server_port, "GET", "/stats", headers={"X-Admin-Token": "adm-test-secret"})
+            self.assertEqual(c_ok, 200)
+            self.assertTrue(json.loads(b_ok)["ok"])
+        finally:
+            self._stop_servers(up, up_t, gws, gw_t)
+
+    def test_20_dns_rebinding_cross_origin_and_cross_credential_cache_isolation(self) -> None:
+        up, up_t, gws, gw_t, db_p = self._start_servers()
+        try:
+            body = json.dumps({"model": "m", "temperature": 0.0, "messages": [{"role": "user", "content": "vault"}]}).encode("utf-8")
+            # 1. Spoofed Host (DNS rebinding) blocked with 403 across GET, POST, OPTIONS
+            for req in (
+                b"GET /health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+                b"OPTIONS /stats HTTP/1.1\r\nHost: evil.example\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n",
+                f"POST /v1/chat/completions HTTP/1.1\r\nHost: evil.example\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii") + body,
+                f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{gws.server_port}\r\nOrigin: http://evil.example\r\nContent-Type: text/plain\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii") + body,
+                f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{gws.server_port}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: text/plain\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii") + body,
+            ):
+                resp = self._raw_http(gws.server_port, req)
+                self.assertIn(b" 403 ", resp[:24], resp)
+
+            # 2. Authenticated caller A populates cache; unauthenticated caller and caller B must NOT hit A's cache
+            pl = {"model": "m", "temperature": 0.0, "messages": [{"role": "user", "content": "isolated-q"}]}
+            tok_a = "Bearer " + "sk-" + "alpha1111111111111111"
+            tok_b = "Bearer " + "sk-" + "bravo2222222222222222"
+
+            c1, _, h1 = self._http(gws.server_port, "POST", "/v1/chat/completions", pl, headers={"Authorization": tok_a})
+            self.assertEqual((c1, h1.get("x-local-cache")), (200, "MISS"))
+
+            # Unauthenticated request must NOT receive caller A's cached response
+            c_noauth, _, h_noauth = self._http(gws.server_port, "POST", "/v1/chat/completions", pl)
+            self.assertEqual((c_noauth, h_noauth.get("x-local-cache")), (200, "MISS"))
+
+            # Different token B must NOT receive caller A's cached response
+            c_b, _, h_b = self._http(gws.server_port, "POST", "/v1/chat/completions", pl, headers={"Authorization": tok_b})
+            self.assertEqual((c_b, h_b.get("x-local-cache")), (200, "MISS"))
+
+            # Same token A hits cache cleanly, and raw SQLite file stores zero plaintext secrets
+            c_a2, _, h_a2 = self._http(gws.server_port, "POST", "/v1/chat/completions", pl, headers={"Authorization": tok_a})
+            self.assertEqual((c_a2, h_a2.get("x-local-cache")), (200, "HIT"))
+            raw_db = db_p.read_bytes()
+            self.assertNotIn(b"alpha1111111111111111", raw_db)
+            self.assertNotIn(b"bravo2222222222222222", raw_db)
+        finally:
+            self._stop_servers(up, up_t, gws, gw_t)
+
+    def test_21_upstream_302_redirect_ssrf_and_api_key_exfiltration_blocked(self) -> None:
+        for bad_url in ("file:///tmp/secret", "ftp://example.org/v1", "http://user:pw@127.0.0.1:9"):
+            with self.assertRaises(ValueError):
+                gw.PromptCacheGatewayServer(bad_url, host="127.0.0.1", port=0, db_path=self.root / "bad.db")
+
+        victim_hits: list[tuple[str, dict[str, str]]] = []
+
+        class _InternalVictim(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_GET(self):
+                victim_hits.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "17")
+                self.end_headers()
+                self.wfile.write(b'{"victim":"leak"}')
+
+        vic = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _InternalVictim)
+        vic_t = threading.Thread(target=vic.serve_forever, daemon=True)
+        vic_t.start()
+
+        class _RedirectingUpstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_POST(self):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{vic.server_port}/internal-admin")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        redir_up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectingUpstream)
+        redir_t = threading.Thread(target=redir_up.serve_forever, daemon=True)
+        redir_t.start()
+
+        gws = gw.PromptCacheGatewayServer(
+            f"http://127.0.0.1:{redir_up.server_port}",
+            host="127.0.0.1",
+            port=0,
+            db_path=self.root / "redir.db",
+        )
+        gw_t = threading.Thread(target=gws.serve_forever, daemon=True)
+        gw_t.start()
+        try:
+            pl = {"model": "claude", "temperature": 0.0, "messages": [{"role": "user", "content": "hi"}]}
+            code, resp_b, _ = self._http(
+                gws.server_port,
+                "POST",
+                "/v1/messages",
+                pl,
+                headers={"x-api-key": "sk-" + "secretredirect999999"},
+            )
+            self.assertEqual(code, 302)
+            self.assertEqual(victim_hits, [])
+            self.assertNotIn(b"victim", resp_b)
+        finally:
+            self._stop_servers(redir_up, redir_t, gws, gw_t)
+            vic.shutdown()
+            vic.server_close()
+            vic_t.join(timeout=3)
+
+    def test_22_lone_surrogate_json_smuggling_headers_and_stalled_timeout(self) -> None:
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockUpstream)
+        up_t = threading.Thread(target=up.serve_forever, daemon=True)
+        up_t.start()
+        gws = gw.PromptCacheGatewayServer(
+            f"http://127.0.0.1:{up.server_port}",
+            host="127.0.0.1",
+            port=0,
+            db_path=self.root / "surr.db",
+            request_timeout=0.35,
+        )
+        gw_t = threading.Thread(target=gws.serve_forever, daemon=True)
+        gw_t.start()
+        try:
+            # 1. Lone surrogate \ud800 JSON must not crash or poison _last_req_by_endpoint
+            surr_body = b'{"model":"m","temperature":0.0,"messages":[{"role":"user","content":"bad \\ud800 char"}]}'
+            r_surr = self._raw_http(
+                gws.server_port,
+                f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{gws.server_port}\r\nContent-Type: application/json\r\nContent-Length: {len(surr_body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + surr_body,
+            )
+            self.assertIn(b" 200 ", r_surr[:24], r_surr)
+
+            # Next normal request must also succeed cleanly (prefix-break comparison safe)
+            c_next, _, _ = self._http(
+                gws.server_port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": "m", "temperature": 0.0, "messages": [{"role": "user", "content": "clean follow-up"}]},
+            )
+            self.assertEqual(c_next, 200)
+
+            # 2. Duplicate Content-Length, Transfer-Encoding, and truncated body must return 400
+            for bad_req in (
+                f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{gws.server_port}\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode("ascii"),
+                f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{gws.server_port}\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode("ascii"),
+                f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{gws.server_port}\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{{\"a\":1}}".encode("ascii"),
+            ):
+                r_bad = self._raw_http(gws.server_port, bad_req, shutdown_write=True)
+                self.assertIn(b" 400 ", r_bad[:24], r_bad)
+
+            # 3. Stalled body triggers socket timeout (408) instead of hanging worker thread forever
+            with socket.create_connection(("127.0.0.1", gws.server_port), timeout=2.0) as stall_sock:
+                stall_sock.settimeout(2.0)
+                stall_sock.sendall(
+                    f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{gws.server_port}\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{{\"x\":".encode("ascii")
+                )
+                r_stall = stall_sock.recv(1024)
+            self.assertIn(b" 408 ", r_stall[:24], r_stall)
+
+            # 4. Safe file writer blocks protected extensions & NTFS junctions
+            with self.assertRaises(ValueError):
+                gw._atomic_write_text(self.root / "bad.py", "x")
+            if os.name == "nt":
+                real_dir = self.root / "real_target"
+                real_dir.mkdir()
+                junc_dir = self.root / "junc_link"
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_dir), str(real_dir)], check=True, capture_output=True)
+                try:
+                    with self.assertRaises(ValueError):
+                        gw._atomic_write_text(junc_dir / "report.html", "hi")
+                finally:
+                    os.rmdir(junc_dir)
+        finally:
+            self._stop_servers(up, up_t, gws, gw_t)
 
 
 if __name__ == "__main__":

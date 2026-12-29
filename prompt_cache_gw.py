@@ -25,8 +25,10 @@ import math
 import os
 import re
 import secrets
+import socket
 import socketserver
 import sqlite3
+import stat
 import threading
 import time
 import urllib.error
@@ -38,6 +40,22 @@ from typing import Any, Sequence
 __version__ = "1.0.0"
 
 _MAX_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB
+_MAX_UPSTREAM_BYTES = 16 * 1024 * 1024  # 16 MiB
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_FORBIDDEN_OUT_EXTS = frozenset({
+    ".py",
+    ".pyc",
+    ".pyo",
+    ".exe",
+    ".dll",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".vbs",
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+})
 
 # ANSI CSI / OSC escape sequences
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -125,8 +143,41 @@ def estimate_tokens(text: str) -> int:
     return int(math.ceil(cjk * 1.25 + other / 3.8))
 
 
+def _sanitize_surrogates_str(value: str) -> str:
+    """Replace unpaired UTF-16 surrogates with U+FFFD so UTF-8 encoding never crashes."""
+    return _SURROGATE_RE.sub("\ufffd", value) if _SURROGATE_RE.search(value) else value
+
+
+def _sanitize_json_obj(obj: Any) -> Any:
+    """Recursively scrub unpaired UTF-16 surrogates decoded from \\uD800-\\uDFFF JSON escapes."""
+    if isinstance(obj, str):
+        return _sanitize_surrogates_str(obj)
+    if isinstance(obj, list):
+        return [_sanitize_json_obj(x) for x in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_json_obj(x) for x in obj]
+    if isinstance(obj, dict):
+        return {
+            (_sanitize_surrogates_str(k) if isinstance(k, str) else k): _sanitize_json_obj(v)
+            for k, v in obj.items()
+        }
+    return obj
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if path itself is a symlink or Windows NTFS reparse point / junction."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
 def _safe_json_for_script(obj: Any) -> str:
-    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    raw = json.dumps(_sanitize_json_obj(obj), ensure_ascii=False, separators=(",", ":"))
     return (
         raw.replace("&", "\\u0026")
         .replace("<", "\\u003c")
@@ -137,13 +188,27 @@ def _safe_json_for_script(obj: Any) -> str:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
+    if path.suffix.lower() in _FORBIDDEN_OUT_EXTS:
+        raise ValueError(f"Refusing to overwrite protected file type: {path.suffix}")
+    if os.path.lexists(path):
+        if _is_reparse_or_symlink(path):
+            raise ValueError("Refusing to write through symlink or NTFS reparse point")
+        if path.is_dir():
+            raise ValueError("Output target is a directory")
+    if os.path.lexists(path.parent) and _is_reparse_or_symlink(path.parent):
+        raise ValueError("Refusing to write inside symlink or NTFS reparse-point parent directory")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    if _is_reparse_or_symlink(path.parent):
+        raise ValueError("Refusing to write inside symlink or NTFS reparse-point parent directory")
+    safe_bytes = _sanitize_surrogates_str(text).encode("utf-8", errors="replace")
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        tmp.write_text(text, encoding="utf-8")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(safe_bytes)
         os.replace(tmp, path)
     finally:
-        if tmp.exists():
+        if os.path.lexists(tmp):
             try:
                 tmp.unlink()
             except OSError:
@@ -388,7 +453,12 @@ def _extract_prefix_bytes(payload: dict[str, Any], *, keep_msgs: int | None = No
             prefix_obj["messages"] = msgs
         else:
             prefix_obj["messages"] = msgs[:keep_msgs]
-    return json.dumps(prefix_obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return json.dumps(
+        _sanitize_json_obj(prefix_obj),
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8", errors="replace")
 
 
 def _classify_break_cause(prev_snip: str, curr_snip: str, prev_obj: dict[str, Any], curr_obj: dict[str, Any]) -> tuple[str, str]:
@@ -481,6 +551,10 @@ class CacheStore:
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
+        if os.path.lexists(self.db_path) and _is_reparse_or_symlink(self.db_path):
+            raise ValueError("Refusing to open SQLite cache DB through symlink or reparse point")
+        if os.path.lexists(self.db_path.parent) and _is_reparse_or_symlink(self.db_path.parent):
+            raise ValueError("Refusing to open SQLite cache DB inside symlink or reparse-point directory")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -544,7 +618,7 @@ class CacheStore:
         prompt_tokens: int,
         completion_tokens: int,
     ) -> None:
-        safe_resp = redact_obj(response_obj)
+        safe_resp = _sanitize_json_obj(redact_obj(response_obj))
         resp_json = json.dumps(safe_resp, ensure_ascii=False, separators=(",", ":"))
         now = time.time()
         with self._lock:
@@ -618,9 +692,37 @@ def _extract_response_tokens(resp_obj: dict[str, Any], req_payload: dict[str, An
     return pt_est, ct_est
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block automatic HTTP 301/302/303/307/308 redirects to prevent SSRF and credential leaks."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
+
+
 class _GatewayRuntime:
     def __init__(self, upstream_url: str, db_path: str | Path, admin_token: str) -> None:
-        self.upstream_url = upstream_url.rstrip("/")
+        clean_upstream = str(upstream_url or "").strip().rstrip("/")
+        if not clean_upstream or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in clean_upstream):
+            raise ValueError("Invalid upstream URL: empty or contains control/whitespace characters")
+        parsed = urllib.parse.urlsplit(clean_upstream)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            raise ValueError("Upstream URL must use http:// or https:// with an explicit hostname")
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValueError("Upstream URL must not embed userinfo credentials")
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError("Upstream URL has an invalid port") from exc
+
+        self.upstream_url = clean_upstream
         self.admin_token = admin_token
         self.store = CacheStore(db_path)
         self._lock = threading.Lock()
@@ -631,9 +733,12 @@ class _GatewayRuntime:
         self.bypassed = 0
         self.tool_saved_tokens = 0
         self.tool_saved_chars = 0
-        parsed = urllib.parse.urlparse(self.upstream_url)
         self._is_loopback_upstream = (parsed.hostname or "").lower() in ("127.0.0.1", "localhost")
-        self._direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._direct_opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler,
+        )
+        self._default_opener = urllib.request.build_opener(_NoRedirectHandler)
 
     def close(self) -> None:
         self.store.close()
@@ -644,15 +749,23 @@ class _GatewayRuntime:
         # Forward auth headers strictly in memory only — never logged or stored
         for hk in ("authorization", "x-api-key", "anthropic-version"):
             val = req_headers.get(hk)
-            if val:
+            if val and not any(ch in val for ch in ("\r", "\n", "\x00")):
                 fwd_headers[hk] = val
         req = urllib.request.Request(url, data=body_bytes, headers=fwd_headers, method="POST")
-        opener = self._direct_opener if self._is_loopback_upstream else urllib.request.build_opener()
+        opener = self._direct_opener if self._is_loopback_upstream else self._default_opener
         try:
             with opener.open(req, timeout=60) as resp:
-                return int(resp.status), resp.read(), resp.headers.get("Content-Type", "application/json")
+                raw = resp.read(_MAX_UPSTREAM_BYTES + 1)
+                if len(raw) > _MAX_UPSTREAM_BYTES:
+                    return 502, b'{"ok":false,"error":"upstream_response_too_large"}', "application/json"
+                return int(resp.status), raw, resp.headers.get("Content-Type", "application/json")
         except urllib.error.HTTPError as err:
-            return int(err.code), err.read(), err.headers.get("Content-Type", "application/json")
+            raw_err = err.read(_MAX_UPSTREAM_BYTES + 1) if err.fp is not None else b""
+            if len(raw_err) > _MAX_UPSTREAM_BYTES:
+                return 502, b'{"ok":false,"error":"upstream_response_too_large"}', "application/json"
+            return int(err.code), raw_err, err.headers.get("Content-Type", "application/json")
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError):
+            return 502, b'{"ok":false,"error":"upstream_unreachable"}', "application/json"
 
 
 class PromptCacheGatewayServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -667,12 +780,18 @@ class PromptCacheGatewayServer(socketserver.ThreadingMixIn, http.server.HTTPServ
         port: int = 0,
         db_path: str | Path = "state/cache.db",
         admin_token: str | None = None,
+        request_timeout: float = 15.0,
     ) -> None:
         if host not in ("127.0.0.1", "localhost"):
             raise ValueError("Gateway must bind loopback only (127.0.0.1 or localhost)")
+        self.request_timeout = max(0.2, float(request_timeout))
         self.admin_token = admin_token or secrets.token_hex(16)
         self.runtime = _GatewayRuntime(upstream_url, db_path, self.admin_token)
         super().__init__((host, int(port)), self._make_handler())
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # Suppress default traceback printing so local user paths / headers never leak to stderr
+        return
 
     def server_close(self) -> None:
         self.runtime.close()
@@ -683,28 +802,85 @@ class PromptCacheGatewayServer(socketserver.ThreadingMixIn, http.server.HTTPServ
         srv = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            timeout = srv.request_timeout
+
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return  # Silent — never emit request headers or tokens
 
-            def _send_json(self, code: int, obj: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
-                data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            def _send_json(
+                self,
+                code: int,
+                obj: dict[str, Any],
+                extra_headers: dict[str, str] | None = None,
+                *,
+                close: bool = False,
+            ) -> None:
+                data = json.dumps(_sanitize_json_obj(obj), ensure_ascii=False).encode("utf-8", errors="replace")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                if close:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
                 if extra_headers:
                     for hk, hv in extra_headers.items():
                         self.send_header(hk, hv)
                 self.end_headers()
                 self.wfile.write(data)
 
+            def _check_l7_shield(self) -> bool:
+                """Enforce loopback Host, Origin, and Sec-Fetch-Site guards against DNS rebinding / CSRF."""
+                host_values = self.headers.get_all("Host") or []
+                if len(host_values) != 1:
+                    self._send_json(403, {"ok": False, "error": "host_not_allowed"}, close=True)
+                    return False
+                host_hdr = host_values[0].strip().lower()
+                allowed_hosts = {
+                    "127.0.0.1",
+                    "localhost",
+                    f"127.0.0.1:{srv.server_port}",
+                    f"localhost:{srv.server_port}",
+                }
+                if host_hdr not in allowed_hosts:
+                    self._send_json(403, {"ok": False, "error": "host_not_allowed"}, close=True)
+                    return False
+
+                origin_hdr = self.headers.get("Origin")
+                if origin_hdr is not None:
+                    allowed_origins = {
+                        "http://127.0.0.1",
+                        "http://localhost",
+                        f"http://127.0.0.1:{srv.server_port}",
+                        f"http://localhost:{srv.server_port}",
+                    }
+                    if origin_hdr.strip().lower() not in allowed_origins:
+                        self._send_json(403, {"ok": False, "error": "cross_origin_blocked"}, close=True)
+                        return False
+
+                sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if sfs and sfs not in ("same-origin", "none"):
+                    self._send_json(403, {"ok": False, "error": "cross_site_blocked"}, close=True)
+                    return False
+                return True
+
+            def do_OPTIONS(self) -> None:
+                if not self._check_l7_shield():
+                    return
+                self._send_json(204, {"ok": True})
+
             def do_GET(self) -> None:
+                if not self._check_l7_shield():
+                    return
                 parsed = urllib.parse.urlparse(self.path)
                 if parsed.path == "/health":
                     self._send_json(200, {"ok": True, "port": int(srv.server_port)})
                     return
                 if parsed.path == "/stats":
                     tok = self.headers.get("X-Admin-Token") or ""
-                    if not hmac.compare_digest(tok, rt.admin_token):
+                    tok_bytes = tok.encode("utf-8", errors="surrogateescape")
+                    expected_bytes = rt.admin_token.encode("utf-8", errors="surrogateescape")
+                    if not tok or not hmac.compare_digest(tok_bytes, expected_bytes):
                         self._send_json(401, {"ok": False, "error": "unauthorized"})
                         return
                     db_sum = rt.store.summary()
@@ -734,30 +910,74 @@ class PromptCacheGatewayServer(socketserver.ThreadingMixIn, http.server.HTTPServ
                 self._send_json(404, {"ok": False, "error": "not_found"})
 
             def do_POST(self) -> None:
+                if not self._check_l7_shield():
+                    return
                 parsed = urllib.parse.urlparse(self.path)
                 if parsed.path not in ("/v1/chat/completions", "/v1/messages"):
                     self._send_json(404, {"ok": False, "error": "not_found"})
                     return
+                if self.headers.get("Transfer-Encoding") is not None:
+                    self._send_json(400, {"ok": False, "error": "transfer_encoding_unsupported"}, close=True)
+                    return
+                cl_values = self.headers.get_all("Content-Length") or []
+                if len(cl_values) != 1:
+                    self._send_json(400, {"ok": False, "error": "invalid_content_length"}, close=True)
+                    return
                 try:
-                    clen = int(self.headers.get("Content-Length") or "0")
+                    clen = int(cl_values[0].strip())
                 except ValueError:
-                    self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+                    self._send_json(400, {"ok": False, "error": "invalid_content_length"}, close=True)
                     return
                 if clen <= 0 or clen > _MAX_BODY_BYTES:
-                    self._send_json(413 if clen > _MAX_BODY_BYTES else 400, {"ok": False, "error": "invalid_body_size"})
+                    self._send_json(
+                        413 if clen > _MAX_BODY_BYTES else 400,
+                        {"ok": False, "error": "invalid_body_size"},
+                        close=True,
+                    )
                     return
-                raw_body = self.rfile.read(clen)
                 try:
-                    payload = json.loads(raw_body.decode("utf-8"))
-                    if not isinstance(payload, dict):
+                    raw_body = self.rfile.read(clen)
+                except (TimeoutError, socket.timeout):
+                    self._send_json(408, {"ok": False, "error": "request_timeout"}, close=True)
+                    return
+                if len(raw_body) != clen:
+                    self._send_json(400, {"ok": False, "error": "truncated_body"}, close=True)
+                    return
+                try:
+                    raw_payload = json.loads(raw_body.decode("utf-8"))
+                    if not isinstance(raw_payload, dict):
                         raise ValueError("object expected")
+                    payload = _sanitize_json_obj(raw_payload)
                 except Exception:
-                    self._send_json(400, {"ok": False, "error": "invalid_json"})
+                    self._send_json(400, {"ok": False, "error": "invalid_json"}, close=True)
                     return
 
                 # Compress tool outputs & canonicalize
                 comp_payload, comp_stats = compress_request_tool_outputs(payload)
                 canon = canonicalize_request(comp_payload)
+
+                auth_hdr = (self.headers.get("Authorization") or "").strip()
+                api_key_hdr = (self.headers.get("x-api-key") or "").strip()
+                if auth_hdr or api_key_hdr:
+                    auth_scope = hashlib.sha256(
+                        b"auth:"
+                        + auth_hdr.encode("utf-8", errors="surrogateescape")
+                        + b"\x00key:"
+                        + api_key_hdr.encode("utf-8", errors="surrogateescape")
+                    ).hexdigest()
+                else:
+                    auth_scope = ""
+
+                key_bytes = json.dumps(
+                    {"auth_scope": auth_scope, "endpoint": parsed.path, "request": canon},
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8", errors="replace")
+                cache_key = hashlib.sha256(key_bytes).hexdigest()
+                fwd_bytes = json.dumps(canon, ensure_ascii=False, separators=(",", ":")).encode(
+                    "utf-8", errors="replace"
+                )
 
                 # Diagnose prefix break against previous request on this endpoint
                 with rt._lock:
@@ -779,14 +999,6 @@ class PromptCacheGatewayServer(socketserver.ThreadingMixIn, http.server.HTTPServ
                 stream = bool(payload.get("stream", False))
                 cacheable = (temp <= 0.1) and (not stream)
 
-                key_bytes = json.dumps(
-                    {"endpoint": parsed.path, "request": canon},
-                    sort_keys=True,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-                cache_key = hashlib.sha256(key_bytes).hexdigest()
-
                 if cacheable:
                     cached = rt.store.get(cache_key)
                     if cached is not None:
@@ -796,12 +1008,11 @@ class PromptCacheGatewayServer(socketserver.ThreadingMixIn, http.server.HTTPServ
                         return
 
                 fwd_headers = {k.lower(): v for k, v in self.headers.items()}
-                fwd_bytes = json.dumps(canon, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 status, up_bytes, ctype = rt.forward_upstream(parsed.path, fwd_bytes, fwd_headers)
 
                 if cacheable and status == 200:
                     try:
-                        resp_obj = json.loads(up_bytes.decode("utf-8"))
+                        resp_obj = _sanitize_json_obj(json.loads(up_bytes.decode("utf-8")))
                         if isinstance(resp_obj, dict):
                             pt, ct = _extract_response_tokens(resp_obj, canon)
                             rt.store.put(cache_key, parsed.path, str(payload.get("model") or ""), resp_obj, pt, ct)
